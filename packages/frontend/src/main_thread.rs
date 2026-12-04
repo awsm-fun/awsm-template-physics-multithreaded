@@ -29,8 +29,8 @@ use std::rc::Rc;
 
 use awsm_renderer_settings::fullscreen::{self, FullscreenHooks};
 use awsm_renderer_settings::{
-    probe_gpu, GpuInfo, SettingsConfig, SettingsHooks, SettingsOptions, SettingsPanel,
-    SettingsStore, SettingsToWorker, SettingsUi,
+    probe_gpu, AutoTuneHooks, GpuInfo, SettingsConfig, SettingsHooks, SettingsOptions,
+    SettingsPanel, SettingsStore, SettingsToWorker, SettingsUi, TuneSummary,
 };
 use awsm_renderer_stats::{StatsHooks, StatsPanel, StatsToWorker};
 use dominator::{clone, html};
@@ -78,7 +78,8 @@ pub(crate) const QUALITY_NOTICE_ID: &str = "quality-notice";
 ///   points at Settings). A stored choice always wins, and `?aa=<id>`
 ///   overrides it for one session.
 /// - **Resolution** (the fill-rate lever): the canvas renders at
-///   `devicePixelRatio × scale` device pixels, 50–100% in 5% steps. Fill
+///   `devicePixelRatio × scale` device pixels, from 50% in 5% steps (up to
+///   200% on a ~1x desktop display, 100% on a dense one). Fill
 ///   rate — not geometry — bounds this scene, so on a weak GPU (or a
 ///   high-DPR phone) this is what buys the framerate back. The default is
 ///   native resolution capped at a 2.8 MP pixel budget (never below an
@@ -87,6 +88,8 @@ pub(crate) const QUALITY_NOTICE_ID: &str = "quality-notice";
 ///   frame over a 120 Hz display's budget; the renderer's per-pixel cost
 ///   scales with pixel count, so the budget is in pixels, not DPR.) TAA's
 ///   upscaling presets scale the renderer's internal size on top of it.
+///   The kit's auto-tuner moves the default from there (see `feed_tuner`);
+///   a slider drag makes the scale the user's, which it never moves.
 fn settings_config() -> SettingsConfig {
     SettingsConfig::default()
 }
@@ -193,6 +196,23 @@ fn element(tag: &str, class: &str) -> HtmlElement {
         .unchecked_into();
     el.set_class_name(class);
     el
+}
+
+/// A stats report from the render worker feeds the resolution auto-tuner
+/// (reports still showing a `status` have no figures yet). `may_raise` is
+/// always true: this page has no rounds or menus to wait for.
+fn feed_tuner(settings: &SettingsPanel, stats: &StatsPanel) {
+    if let Some(report) = stats.last_report().filter(|r| r.status.is_none()) {
+        let s = report.summary;
+        settings.tune(
+            TuneSummary {
+                gpu_ms: s.gpu_ms,
+                fps: s.fps,
+                refresh_ms: s.refresh_ms,
+            },
+            true,
+        );
+    }
 }
 
 /// Posts one of the kit's messages (already a JS value) to the render worker.
@@ -420,7 +440,11 @@ fn setup(
     let on_render_msg = Closure::<dyn FnMut(MessageEvent)>::new(
         clone!(physics, status, audio, settings, stats, cues_ms, perf => move |e: MessageEvent| {
             let data = e.data();
-            if settings.handle_js(&data) || stats.handle_js(&data) {
+            if settings.handle_js(&data) {
+                return;
+            }
+            if stats.handle_js(&data) {
+                feed_tuner(&settings, &stats);
                 return;
             }
             match serde_wasm_bindgen::from_value::<RenderMsg>(data) {
@@ -485,8 +509,10 @@ fn setup(
                     loading_log("first frames rendered — ready");
                     loading_done();
                     // The game is visible now — if this load applied the
-                    // reduced touch-device defaults, say so.
+                    // reduced touch-device defaults, say so. The resolution
+                    // auto-tuner's warm-up starts here too.
                     settings.ready();
+                    settings.tune_ready();
                     status.set("playing — roll · Space jump · click drops a ball · right-drag orbit".into());
                     // No AA reconcile here: the render worker BUILT at the
                     // desired mode (it rode the spawn payload).
@@ -530,6 +556,18 @@ fn setup(
             extra_rows: Vec::new(),
         },
     );
+    // The kit's resolution auto-tuner: from the stats reports (`feed_tuner`)
+    // it moves the canvas scale (through `on_resize` above) and, under TAA,
+    // TAA's internal render scale (`taa-scale`, applied by the render
+    // worker). A user's own resolution choice is never moved.
+    settings.auto_tune(AutoTuneHooks {
+        post_taa_scale: Box::new(clone!(render => move |scale| {
+            post_kit(&render, SettingsToWorker::TaaScale { scale }.to_js());
+        })),
+        log: Some(Box::new(|line: &str| tracing::info!("[tune] {line}"))),
+        on_advice: None,
+        on_struggling: None,
+    });
 
     // Left-clicks drop balls (relayed to render for unprojection); right-drags
     // orbit and the wheel zooms; a pointerdown is also the gesture that starts

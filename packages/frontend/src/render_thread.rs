@@ -24,8 +24,8 @@ use std::rc::Rc;
 use awsm_renderer::buffer::shared_arena::foreign_write;
 use awsm_renderer::transforms::TransformKey;
 use awsm_renderer_settings::{
-    apply_anti_aliasing, post_to_page, scene_anti_aliasing, AaMode, SettingsToPage,
-    SettingsToWorker,
+    apply_anti_aliasing, apply_taa_scale, post_to_page, scene_anti_aliasing, AaMode,
+    SettingsToPage, SettingsToWorker,
 };
 use awsm_renderer_stats::{
     post_report, stats_logging, FrameInput, RendererTimings, StatsCollector, StatsToWorker,
@@ -178,15 +178,18 @@ pub fn start(payload: JsValue) -> Result<(), JsValue> {
     // This worker's messages from main, from now on (the bootstrap's init
     // handler has done its job): the stats panel talks to the collector even
     // while the scene loads, and Settings changes made meanwhile wait in
-    // `pending_aa` for the render loop.
+    // `pending_aa` (and the auto-tuner's TAA scale in `pending_taa_scale`)
+    // for the render loop.
     let camera = Rc::new(RefCell::new(OrbitCamera::start()));
     let pending_aa: Rc<Cell<Option<AaMode>>> = Rc::new(Cell::new(None));
+    let pending_taa_scale: Rc<Cell<Option<f32>>> = Rc::new(Cell::new(None));
     let drop_target: Rc<RefCell<Option<DropTarget>>> = Rc::new(RefCell::new(None));
     install_render_input(
         camera.clone(),
         canvas.clone(),
         drop_target.clone(),
         pending_aa.clone(),
+        pending_taa_scale.clone(),
     )?;
     // The panel's "starting…" until the scene is on screen.
     post_report(STATS.with_borrow(StatsCollector::placeholder));
@@ -205,6 +208,7 @@ pub fn start(payload: JsValue) -> Result<(), JsValue> {
             camera_ring,
             camera,
             pending_aa,
+            pending_taa_scale,
             drop_target,
         )
         .await;
@@ -226,6 +230,7 @@ async fn run(
     camera_ring: &'static CameraRing,
     camera: Rc<RefCell<OrbitCamera>>,
     pending_aa: Rc<Cell<Option<AaMode>>>,
+    pending_taa_scale: Rc<Cell<Option<f32>>>,
     drop_target: Rc<RefCell<Option<DropTarget>>>,
 ) -> Result<(), JsValue> {
     use awsm_renderer::camera::CameraParams;
@@ -606,6 +611,19 @@ async fn run(
             }
             return;
         };
+        // The auto-tuner's TAA render scale (the kit's `taa-scale`): sync, no
+        // compile, TAA keeps its history. Only here, with the renderer in hand
+        // and no anti-aliasing change pending or running (an `anti-alias`
+        // drops a pending one: the new mode brings its own scale).
+        if let Some(scale) = pending_taa_scale.take() {
+            match apply_taa_scale(r, scale) {
+                Ok(Some(applied)) => {
+                    tracing::info!("render thread: TAA render scale {applied}")
+                }
+                Ok(None) => {}
+                Err(message) => tracing::warn!("render thread: {message}"),
+            }
+        }
 
         STATS.with_borrow_mut(|stats| {
             // Phase timing for the Stats panel, only while it shows the
@@ -1000,9 +1018,9 @@ fn aspect(canvas: &web_sys::OffscreenCanvas) -> f32 {
 
 /// Install this worker's `onmessage`, for the rest of its life (it replaces
 /// the bootstrap's init handler, which has done its job): the kit's messages
-/// — Settings' `anti-alias` and `resize`, the stats panel's `stats-view` and
-/// `stats-page` — and [`DropMsg`] clicks. (The camera does not come through
-/// here: see [`CameraRing`].)
+/// — Settings' `anti-alias`, `resize` and `taa-scale`, the stats panel's
+/// `stats-view` and `stats-page` — and [`DropMsg`] clicks. (The camera does
+/// not come through here: see [`CameraRing`].)
 ///
 /// A click becomes a ball once the scene is loaded (`drop_target`): unproject
 /// the NDC point through the current camera onto the tabletop plane, clamp
@@ -1013,6 +1031,7 @@ fn install_render_input(
     canvas: web_sys::OffscreenCanvas,
     drop_target: Rc<RefCell<Option<DropTarget>>>,
     pending_aa: Rc<Cell<Option<AaMode>>>,
+    pending_taa_scale: Rc<Cell<Option<f32>>>,
 ) -> Result<(), JsValue> {
     let scope = js_sys::global().unchecked_into::<web_sys::DedicatedWorkerGlobalScope>();
     let cb = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
@@ -1020,9 +1039,17 @@ fn install_render_input(
         match SettingsToWorker::from_js(&data) {
             // A Settings anti-aliasing change — stash it for the render loop
             // to apply (it owns the renderer; we can't touch it from here).
-            // A newer change replaces one not applied yet.
+            // A newer change replaces one not applied yet, and drops a
+            // pending TAA scale (the new mode brings its own).
             Some(Ok(SettingsToWorker::AntiAlias { mode })) => {
                 pending_aa.set(Some(mode));
+                pending_taa_scale.set(None);
+                return;
+            }
+            // The page's auto-tuner moved TAA's internal render scale: the
+            // render loop applies the latest one (`apply_taa_scale`).
+            Some(Ok(SettingsToWorker::TaaScale { scale })) => {
+                pending_taa_scale.set(Some(scale));
                 return;
             }
             // Canvas resize (the Settings panel follows the canvas's layout

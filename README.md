@@ -70,7 +70,7 @@ flowchart TB
     MAIN -- "2 · spawns with PhysicsInit" --> PHYS
     MAIN -- "3 · spawns with the TaskPool address" --> POOL
     RENDER -. "RenderMsg: Progress, PhysicsInit, Ready, Error · kit: aa-compile-*, stats (~1/s)" .-> MAIN
-    MAIN -. "DropMsg · kit: resize, anti-alias, stats-view, stats-page (1/s)" .-> RENDER
+    MAIN -. "DropMsg · kit: resize, anti-alias, taa-scale, stats-view, stats-page (1/s)" .-> RENDER
     PHYS -. "SpawnTaskWorkers, AudioMsg cues" .-> MAIN
     MAIN -- "voices + live AudioParams" --> AUDIO
     RENDER -. "spawned on demand, buffers transferred" .-> BASIS
@@ -368,10 +368,16 @@ its own milestones (audio, worker spawns).
 The bottom-right **Settings** button opens the graphics controls, both
 applied live and remembered (`localStorage`, prefix `awsm_box3d_mt_`):
 
-- **Resolution** (50–100%): the canvas's backing store is its CSS size ×
-  `devicePixelRatio` × this scale, the fill-rate lever. The default is
-  native, capped at a 2.8 MP pixel budget (never below an effective DPR of
-  1), and lower on a touch device (60%) or a software GPU (50%).
+- **Resolution** (from 50%; above 100% on a ~1x desktop display, up to
+  200%): the canvas's backing store is its CSS size × `devicePixelRatio` ×
+  this scale, the fill-rate lever. The default is native, capped at a
+  2.8 MP pixel budget (never below an effective DPR of 1), and lower on a
+  touch device (60%) or a software GPU (50%). From there the kit's
+  auto-tuner follows the Stats reports to hold 60 fps with headroom: it
+  lowers the scale (under TAA, TAA's internal render scale first: the kit's
+  `taa-scale` message) and raises it, above native where the GPU has the
+  time. Dragging the slider makes the scale yours (stored, never tuned);
+  **Auto** beside it goes back to automatic and tunes from scratch.
 - **Anti-aliasing**: Off, SMAA, MSAA 4×, TAA, and TAA's upscaling presets
   Quality (67%), Balanced (58%) and Performance (50%), which shade fewer
   pixels and rebuild the output at the resolution above. TAA is the
@@ -390,10 +396,10 @@ The Settings and the Stats panel are
 [awsm-renderer-kit](https://github.com/awsm-fun/awsm-renderer-kit)'s
 (`awsm-renderer-settings`, `awsm-renderer-stats`), shared by the awsm
 templates: main shows them, the render worker applies the settings
-(`apply_anti_aliasing`, the canvas resize) and measures the stats. Under
-TAA, the render thread resets a ball's motion history when it teleports
-(the fall-through respawn), so the respawned ball does not reproject the
-history of where it fell from.
+(`apply_anti_aliasing`, the canvas resize, `apply_taa_scale`) and
+measures the stats. Under TAA, the render thread resets a ball's motion
+history when it teleports (the fall-through respawn), so the respawned ball
+does not reproject the history of where it fell from.
 
 ### Stats
 

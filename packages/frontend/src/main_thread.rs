@@ -200,7 +200,8 @@ fn element(tag: &str, class: &str) -> HtmlElement {
 
 /// A stats report from the render worker feeds the resolution auto-tuner
 /// (reports still showing a `status` have no figures yet). `may_raise` is
-/// always true: this page has no rounds or menus to wait for.
+/// always true: this page has no rounds or menus to wait for (0.1.8's
+/// behaviour; `tune_in(summary, None, None)` would wait for 3 s without input).
 fn feed_tuner(settings: &SettingsPanel, stats: &StatsPanel) {
     if let Some(report) = stats.last_report().filter(|r| r.status.is_none()) {
         let s = report.summary;
@@ -559,7 +560,11 @@ fn setup(
     // The kit's resolution auto-tuner: from the stats reports (`feed_tuner`)
     // it moves the canvas scale (through `on_resize` above) and, under TAA,
     // TAA's internal render scale (`taa-scale`, applied by the render
-    // worker). A user's own resolution choice is never moved.
+    // worker). A user's own resolution choice is never moved. With
+    // `on_advice` / `on_struggling` left `None`, the kit shows its own banner
+    // (styled as `.tune-banner` in index.html) when it runs out of levers or
+    // frames are missed at a resolution the user chose;
+    // `settings.set_tune_banner(None)` after this call silences it.
     settings.auto_tune(AutoTuneHooks {
         post_taa_scale: Box::new(clone!(render => move |scale| {
             post_kit(&render, SettingsToWorker::TaaScale { scale }.to_js());

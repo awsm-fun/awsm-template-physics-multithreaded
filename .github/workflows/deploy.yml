@@ -55,7 +55,7 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "single-player-game-physics"
+          shared-key: "physics-multithreaded"
           cache-on-failure: true
 
       - name: Configure Pages

@@ -170,13 +170,12 @@ spatial-audio stage (see [Audio](#audio)); flip `CAMERA_LOCKED` in
 Sound starts on your **first key or click** (browser autoplay policy requires a
 user gesture). See [Audio](#audio) for the full runtime control surface.
 
-Other tasks: `task build` (production build into `dist/`), `task check`
-(threaded `cargo check`, no serve), `task lint` (clippy), `task fmt` (format),
-`task clean`; `cargo test -p box3d-sys` runs the native Box3D + FFI
-struct-layout tests. CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, the
-`box3d-sys` host tests, and `task lint` on every push and PR; on merge to
-`main`, `.github/workflows/deploy.yml` builds and publishes `dist/` to GitHub
-Pages; the same build is double-hosted at the
+Other tasks: `task build` (production build into `dist/`), `task check` (everything
+CI runs: formatting, `box3d-sys`'s native tests, clippy with warnings as errors),
+`task fmt`, `task clean`, and `task editors` (the servers that connect Claude Code to
+[scene.awsm.fun](https://scene.awsm.fun) and [audio.awsm.fun](https://audio.awsm.fun)).
+On every merge to `main`, `.github/workflows/deploy.yml` builds and publishes `dist/`
+to GitHub Pages; the same build is double-hosted at the
 [live site](https://awsm.fun/experiments/box3d-multithreaded).
 
 ## The threads
@@ -597,8 +596,8 @@ git submodule at `vendor/box3d` and built by the local `packages/box3d-sys` crat
 [Box3D — C physics inside the same wasm module](#box3d--c-physics-inside-the-same-wasm-module)
 and `BOX3D.md` for the integration reference.
 
-All Rust crates are from **crates.io** — `awsm-renderer` family `0.47`,
-`awsm-audio` family `2.5`, `dominator` / `futures-signals`, `glam` `0.32`,
+All Rust crates are from **crates.io** — `awsm-renderer` family `0.49`,
+`awsm-audio` family `2.7`, `dominator` / `futures-signals`, `glam` `0.32`,
 `libm` (the wasm libc shim's transcendentals) — with **two** exceptions.
 `awsm-renderer-settings` and `awsm-renderer-stats` (the Settings and Stats
 panels) come from the

@@ -335,7 +335,7 @@ async fn run(
     // Fetch the bundle's `assets/` (env cubemaps, textures, imported-mesh glbs)
     // from our own origin as the loader requests them — the exported files sit
     // next to `scene.toml` under `bundle/` (see `index.html`'s copy-dir of
-    // `media/bundle`). `HttpAssets` is the loader's ready-made web asset source
+    // `media/live/bundle`). `HttpAssets` is the loader's ready-made web asset source
     // (feature = "http"), so the template carries no bespoke fetching glue.
     let assets = awsm_renderer_scene_loader::assets::HttpAssets::new(bundle_base.clone());
     // `LoadPhase::label()` is the loader's human-readable progress line

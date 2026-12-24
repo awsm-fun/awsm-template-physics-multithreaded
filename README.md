@@ -17,7 +17,7 @@ across **three wasm threads plus a physics task pool**, all over one shared
 its solver fans out across web workers through a futex-based task pool, and
 its SSE2 math runs on **wasm simd128**.
 
-The shipped scene is a **red** ball on a felt table with wooden rails. It drops
+The shipped scene is a **red-striped** ball on a felt table with wooden rails. It drops
 in and bounces; you roll it around and make it hop, and it makes 3D sound — a
 rolling rumble that tracks its speed, plus a knock when it hits a rail and a thud
 when it lands. **Click anywhere on the table to drop another (silver) ball
@@ -503,7 +503,7 @@ slower *first* compile.
 
 ## Audio
 
-The SFX are an `awsm-audio` export under `media/audio/` (`project.toml` + the
+The SFX are an `awsm-audio` export under `media/live/audio/` (`project.toml` + the
 rolling-sound `.wasm` worklet). `packages/frontend/src/audio.rs` fetches them same-origin and drives
 them from the physics thread's `AudioMsg`s. The three sounds are **synthesized
 live** — the `.wav` bounces in the export are unused at runtime, so the only asset
@@ -573,11 +573,11 @@ hear lines up with what you see.
 
 1. Export a player bundle from the [scene editor](https://scene.awsm.fun) (a `scene.toml` plus any asset bins),
    and optionally a project from the [audio editor](https://audio.awsm.fun).
-2. Drop them into `media/` — the scene export as `media/bundle/` (`scene.toml`
-   + `assets/`), the audio project as `media/audio/`. That layout is exactly
+2. Drop them into `media/live/` — the scene export as `media/live/bundle/` (`scene.toml`
+   + `assets/`), the audio project as `media/live/audio/`. That layout is exactly
    what gets served: the `copy-dir` links in `packages/frontend/index.html`
    put it in `dist/` same-origin (COEP blocks cross-origin fetches), and
-   `task dev`'s side media server serves `media/` as-is. External scene
+   `task dev`'s side media server serves `media/live/` as-is. External scene
    assets go into the `assets` `HashMap` passed to `load_scene_for_player`.
    The scene's lights, post-processing, clips, texture UV flows and particle
    emitters all play; its authored anti-aliasing does not — the player's
@@ -588,6 +588,36 @@ hear lines up with what you see.
    framing.
 4. In `packages/frontend/src/physics_thread.rs`, tune the materials / impulses / impact mapping; in
    `packages/frontend/src/audio.rs`, point the voices at your own sample names + control-node labels.
+
+## Media
+
+- `media/live/` is what the app loads. It is in git, so a fresh clone runs, and
+  what is on `main` can be published.
+- `media/original/` is what it was made from: Blender files, textures, renders,
+  backups. Git ignores it, except the editors' own projects in `scene/` and
+  `audio/`. Keep a backup of the rest yourself.
+
+Git keeps every version of every file for ever. When `media/live/` gets too big
+for that, stop tracking it and publish from a computer that has it:
+
+1. In `.gitignore`, replace the rules for `media/original/` with `/media`.
+2. Run `git rm -r --cached media`. The files stay on your disk.
+3. In `.github/workflows/`, remove `deploy.yml` and the `build` job of `ci.yml`:
+   GitHub no longer has the media. `task build` still makes a complete `dist/`,
+   to upload to any static host.
+
+## Working with Claude Code
+
+Run `task setup` once: it also turns on a check that keeps home folder paths and
+secrets out of what you push. Then start Claude Code in this folder.
+[`CLAUDE.md`](CLAUDE.md) tells it how this repo works, and `.claude/` has the
+specialists it can call on and the skills it follows, from making a 3D model
+([docs/art-team.md](docs/art-team.md)) to opening a pull request. What things
+should look like is in [`docs/look.md`](docs/look.md). `task editors` connects
+the scene and audio editors.
+
+These start as the same files in every AWSM template. Make them yours: start with
+the table in `CLAUDE.md` and with `docs/look.md`.
 
 ## Dependencies
 

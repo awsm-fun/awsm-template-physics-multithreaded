@@ -1,9 +1,9 @@
 //! The wasm task pool that makes Box3D's internal parallelism real.
 //!
-//! Box3D fans `b3World_Step`'s work out through `b3ParallelFor`
-//! (`vendor/box3d/src/parallel_for.c`): it enqueues up to `workerCount` tasks
-//! via the world def's `enqueueTask` callback, then blocks on `finishTask` for
-//! each. On native that's backed by its pthread scheduler; here it's THIS pool
+//! Box3D runs `b3World_Step` as batches of tasks (`b3RunTaskBatch` in
+//! `vendor/box3d/src/physics_world.c`): it hands up to `workerCount` tasks to
+//! the world def's `enqueueTask` callback, runs the last one of the batch
+//! itself, then blocks on `finishTask` for the others. On native that's backed by its pthread scheduler; here it's THIS pool
 //! — plain web workers attached to the same shared `WebAssembly.Memory`,
 //! coordinating through atomics + wasm futexes (`memory.atomic.wait32` /
 //! `notify`), the same primitives the render→physics frame-tick already uses.
@@ -19,14 +19,14 @@
 //! - `parallel_for.c` bakes `workerIndex` into each TASK (task i → index i),
 //!   so per-worker solver state is really per-task — any anonymous thread may
 //!   run any task.
-//! - Every `b3ParallelFor` finishes all its tasks before returning, so all
-//!   slots are COMPLETE between world steps — [`TaskPool::reset`] (called
-//!   before each `b3World_Step`) can safely recycle them.
+//! - `b3World_Step` finishes all its tasks before returning, so all slots are
+//!   COMPLETE between world steps — [`TaskPool::reset`] (called before each
+//!   `b3World_Step`) can safely recycle them.
 //! - C function pointers are wasm function-table indices, valid on every
 //!   thread of the same module.
 
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::ffi::{c_char, c_void};
+use std::ffi::c_void;
 
 use box3d_sys as b3;
 use wasm_bindgen::prelude::*;
@@ -46,7 +46,7 @@ thread_local! {
 }
 
 /// Mirrors Box3D's `B3_MAX_TASKS` (constants.h) — the most tasks a world step
-/// can enqueue (`b3ParallelFor` runs overflow inline itself; ours does too).
+/// can enqueue (Box3D runs overflow inline itself; ours does too).
 pub const MAX_TASKS: usize = 256;
 /// Mirrors `B3_MAX_WORKERS`; sizes the per-worker claim counters.
 pub const MAX_WORKERS: usize = 32;
@@ -127,7 +127,7 @@ impl TaskPool {
     }
 
     /// Recycle all slots. ONLY safe between world steps — every task is
-    /// COMPLETE then (each `b3ParallelFor` finishes its tasks before
+    /// COMPLETE then (`b3World_Step` finishes its tasks before
     /// returning), so no executor can be touching a slot.
     pub fn reset(&self) {
         let used = self.next_slot.swap(0, Ordering::Relaxed) as usize;
@@ -230,7 +230,7 @@ pub unsafe extern "C" fn enqueue_task(
     task: b3::b3TaskCallback,
     task_context: *mut c_void,
     user_context: *mut c_void,
-    _name: *const c_char,
+    _task_type: b3::b3TaskType,
 ) -> *mut c_void {
     let pool = &*(user_context as *const TaskPool);
     let index = pool.next_slot.fetch_add(1, Ordering::Relaxed) as usize;

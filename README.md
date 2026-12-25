@@ -188,7 +188,7 @@ runtime (the `wasm-bindgen-rayon` pattern — `packages/frontend/src/lib.rs`).
 | **Main** | `packages/frontend/src/main_thread.rs` | Owns the DOM (built with **Dominator**) + keyboard input, the **WebAudio player** (`packages/frontend/src/audio.rs`), and the Settings modal and Stats panel (**awsm-renderer-kit**). Spawns the render worker, the physics worker, and (on the physics worker's request) the task-pool workers. |
 | **Render** | `packages/frontend/src/render_thread.rs` | Hosts **awsm-renderer** on an `OffscreenCanvas`, loads `scene.toml` via `load_scene_for_player`, derives the collider list (`derive_physics`), and every frame publishes its frame time (pacing physics), advances the scene's clips, texture flows and particles, **interpolates** each body's pose at the previous frame's time and writes it into the transform arena (after the clips, so physics wins on the bodies it drives). |
 | **Physics** | `packages/frontend/src/physics_thread.rs` | Runs a **Box3D** world built from the scene's colliders (static table + walls, dynamic ball) at a **fixed step** (`SIM_HZ`, 240 Hz default), catching up to **the render thread's published frame time** each frame, polls input from shared memory, publishes each step’s pose into shared pose rings, and emits audio cues from contact events. |
-| **Task pool ×N** | `packages/frontend/src/physics_tasks.rs` | `hardware_concurrency - 3` (≤4) workers parked on a futex semaphore. Box3D's `b3ParallelFor` enqueues solver tasks into a shared slot array; the pool (and the stepping thread itself) CAS-claim and execute them. Pure compute — no JS, no messages. |
+| **Task pool ×N** | `packages/frontend/src/physics_tasks.rs` | `hardware_concurrency - 3` (≤4) workers parked on a futex semaphore. Box3D's step enqueues its tasks into a shared slot array; the pool (and the stepping thread itself) CAS-claim and execute them. Pure compute — no JS, no messages. |
 
 ### Data flow
 
@@ -630,7 +630,7 @@ git submodule at `vendor/box3d` and built by the local `packages/box3d-sys` crat
 [Box3D — C physics inside the same wasm module](#box3d--c-physics-inside-the-same-wasm-module)
 and `BOX3D.md` for the integration reference.
 
-All Rust crates are from **crates.io** — `awsm-renderer` family `0.49`,
+All Rust crates are from **crates.io** — `awsm-renderer` family `0.50`,
 `awsm-audio` family `2.7`, `dominator` / `futures-signals`, `glam` `0.32`,
 `libm` (the wasm libc shim's transcendentals) — with **two** exceptions.
 `awsm-renderer-settings` and `awsm-renderer-stats` (the Settings and Stats

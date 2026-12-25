@@ -62,14 +62,13 @@ pluggable task system removes the only thing Emscripten would have provided
   fully-serial fallback. Only `workerCount > 1` *without* callbacks spawns
   pthreads — never do that on wasm. Contract details:
   - `void* enqueueTask(b3TaskCallback*, void* taskContext, void* userContext,
-    const char* name)`; returning NULL means "ran serially, finishTask won't
+    b3TaskType)`; returning NULL means "ran serially, finishTask won't
     be called". `finishTask(userTask, userContext)` must **help-execute**
     pending tasks while waiting (mirror `src/scheduler.c`, or pools smaller
     than the task count deadlock).
   - `B3_MAX_WORKERS = 32`, `B3_MAX_TASKS = 256` (`constants.h`).
 - **Platform hooks**: `b3SetAllocator(allocFcn, freeFcn)` — `b3FreeFcn` gets
-  NO size, so an allocator shim must self-describe allocations (size/align
-  header trick); honor the `alignment` argument. Plus `b3SetAssertFcn` and the
+  the size but not the alignment (always 32); honor the `alignment` argument. Plus `b3SetAssertFcn` and the
   log callback.
 - **Determinism**: upstream builds with `-ffp-contract=off`
   (box2d.org/posts/2024/08/determinism) — build.rs mirrors it; it's what makes
@@ -93,14 +92,13 @@ pluggable task system removes the only thing Emscripten would have provided
   Rust global allocator), transcendentals via the `libm` crate
   (`sinf/atan2f/remainderf/nextafterf/…` — no wasm instruction for them;
   `sqrtf`/`fabsf`/etc. lower to instructions, helped by `-fno-math-errno`),
-  spinlock-backed mutexes, trap-loud scheduler stubs (unreachable given our
-  worldDef), and **`b3Hash` ported to Rust** — it lives at the bottom of the
-  excluded `timer.c` upstream.
+  spinlock-backed mutexes, and trap-loud scheduler and semaphore stubs
+  (unreachable given our worldDef).
 - `memcpy/memset/memmove/memcmp` come from Rust's compiler-builtins already in
   the link.
-- Layout safety: `shim/sizes.c` reports C `sizeof` for every mirrored struct;
-  host tests assert them against the Rust `size_of` (26 tests,
-  `cargo test -p box3d-sys`).
+- Layout safety: `shim/sizes.c` reports C `sizeof` for every mirrored struct,
+  and `offsetof` for the fields of the bigger ones; host tests assert them
+  against the Rust mirrors (`cargo test -p box3d-sys`).
 
 ## Task pool (`packages/frontend/src/physics_tasks.rs`)
 
@@ -110,8 +108,8 @@ A `#[repr(C)]` shared `TaskPool` (leaked) with `B3_MAX_TASKS` slots
 CAS-claim pending slots and call the C callback (a wasm function-table index —
 valid on every thread). `finishTask` help-executes per the scheduler.c
 contract. `worldDef.workerCount = pool_threads + 1` (the stepping thread
-participates). Slots reset before each `b3World_Step` — safe because every
-`b3ParallelFor` completes before returning.
+participates). Slots reset before each `b3World_Step` — safe because a step
+finishes all its tasks before it returns.
 
 - **Pool workers are spawned by MAIN, not by the physics thread**: the physics
   worker blocks on the frame-tick futex for its whole life and never services
@@ -129,13 +127,13 @@ participates). Slots reset before each `b3World_Step` — safe because every
 
 ## SIMD (wasm simd128)
 
-Box3D's contact solver is built around 4-wide float SIMD (`b3V32` in
-`src/simd.h`; consumers: `contact_solver.c`, `solver.c`, `dynamic_tree.c`,
-`mesh.c`, `height_field.c`) — scalar-only forfeits the headline perf.
+Box3D's contact solver, hull collision and tree are built around 4-wide float
+SIMD (`src/simd.h`, and `src/simd_wide.h` for the kernels in `wide4.c`; the
+8-wide ones in `wide8.c` are for AVX2 and compile to nothing here) — scalar-only forfeits the headline perf.
 
 - `-DB3_CPU_WASM` flips `core.h` onto its `B3_SIMD_SSE2` path **without any
-  submodule edit**; our `shim/include/emmintrin.h` maps the complete 33-symbol
-  SSE surface onto `wasm_simd128.h` (`__m128 = v128_t`). All ops used are
+  submodule edit**; our `shim/include/emmintrin.h` maps the SSE it
+  uses onto `wasm_simd128.h` (`__m128 = v128_t`). All ops used are
   IEEE-exact (upstream deliberately avoids `_mm_rsqrt_ps`), so the port
   matches SSE2 **bit-for-bit**.
 - Argument-order traps (the reason for hand-mapping):
@@ -145,8 +143,7 @@ Box3D's contact solver is built around 4-wide float SIMD (`b3V32` in
   - `_mm_andnot_ps(a,b)` = `wasm_v128_andnot(b,a)`.
   - `_mm_shuffle_ps`/`_MM_SHUFFLE` stay macros (`__builtin_shufflevector`
     needs immediate lane indices; all call sites pass immediates).
-  - `_mm_load_ss` → `wasm_v128_load32_zero`; the
-    `_mm_castpd_ps(_mm_load_sd(p))` idiom → `wasm_v128_load64_zero`;
+  - `_mm_load_ss` → `wasm_v128_load32_zero`; `_mm_loadl_epi64` → `wasm_v128_load64_zero`;
     `_mm_movemask_ps` → `wasm_i32x4_bitmask`; `_mm_pause` → no-op.
 - `BOX3D_WASM_SCALAR=1` (build.rs env) reverts to the scalar path for A/B.
 - **Measured results**: bit-exact scalar/SIMD parity at step 4800 (pose bits
@@ -251,7 +248,7 @@ For any physics/rendering change, verified via the chrome-devtools MCP:
   physics core; the Rust shim needs
   `[profile.dev.package.box3d-sys] opt-level = 3` at the workspace root
   because `package."*"` does NOT cover workspace members.
-- `b3FreeFcn` gets no size → allocator header trick (see shim notes).
+- C's `free` gets no size → allocator header trick (see shim notes).
 - COOP/COEP (`Trunk.toml` headers + `coi-serviceworker.js` for Pages) is what
   makes `SharedArrayBuffer` exist — any new hosting must send the same two
   headers.

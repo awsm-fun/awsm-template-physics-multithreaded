@@ -22,6 +22,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use awsm_renderer::buffer::shared_arena::foreign_write;
+use awsm_renderer::preallocation::Preallocation;
 use awsm_renderer::transforms::TransformKey;
 use awsm_renderer_settings::{
     apply_anti_aliasing, apply_taa_scale, post_to_page, scene_anti_aliasing, AaMode,
@@ -54,7 +55,7 @@ thread_local! {
 /// release to the next, so a browser that cached an older transcoder (wasm
 /// included: the worker carries the query over to it) would otherwise pair
 /// it with the new JS. Bump it together with awsm-renderer in Cargo.toml.
-const BASIS_VERSION: &str = "0.50.2";
+const BASIS_VERSION: &str = "0.51.0";
 
 /// A drawn ball that moves farther than this in one frame (m) teleported
 /// (physics' fall-through respawn): under TAA its motion history is reset,
@@ -222,6 +223,23 @@ pub fn start(payload: JsValue) -> Result<(), JsValue> {
     Ok(())
 }
 
+/// Room for the scene's geometry, taken at once when the renderer starts. Without
+/// it the buffers start small and are replaced while the scene loads, which costs
+/// memory on the GPU and here. The sizes are what the scene in `media/live/bundle/`
+/// uses, rounded up a little. A larger scene still loads: the buffers grow.
+///
+/// Measure again when the scene changes: `renderer.meshes.geometry_pool_used_bytes()`
+/// is the first number, and the second is about a fifteenth of it.
+fn scene_geometry() -> Preallocation {
+    Preallocation {
+        mesh_geometry_bytes: 202_000,
+        mesh_index_bytes: 14_000,
+        // The scene has nothing see-through.
+        transparent_geometry_bytes: 0,
+        ..Default::default()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     gpu_builder: awsm_renderer::core::renderer::AwsmRendererWebGpuBuilder,
@@ -243,6 +261,7 @@ async fn run(
     // core GPU resources — takes visible time here.
     let mut renderer = AwsmRendererBuilder::new(gpu_builder)
         .with_anti_aliasing(desired_aa.to_anti_aliasing())
+        .with_preallocation(scene_geometry())
         // GPU timing for the Stats panel's GPU group: `Frame` tier =
         // timestamp queries on every pass, folded into one whole-frame span
         // (cheap; silently off without `timestamp-query`). The CPU tier is

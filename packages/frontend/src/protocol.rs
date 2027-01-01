@@ -875,6 +875,9 @@ pub enum RenderMsg {
     PhysicsInit(PhysicsInit),
     /// The first few frames have rendered — the sphere is on screen.
     Ready,
+    /// The browser took the GPU away for good (a driver reset, a crashed GPU
+    /// process). Only a reload brings it back.
+    GpuLost { reason: String },
     /// Something failed in the render worker.
     Error { message: String },
 }

@@ -69,7 +69,7 @@ flowchart TB
     MAIN -- "1 · spawns, transfers the OffscreenCanvas" --> RENDER
     MAIN -- "2 · spawns with PhysicsInit" --> PHYS
     MAIN -- "3 · spawns with the TaskPool address" --> POOL
-    RENDER -. "RenderMsg: Progress, PhysicsInit, Ready, Error · kit: aa-compile-*, graphics-options, graphics-done, measured, stats (~1/s)" .-> MAIN
+    RENDER -. "RenderMsg: Progress, PhysicsInit, Ready, GpuLost, Error · kit: aa-compile-*, graphics-options, graphics-done, measured, stats (~1/s)" .-> MAIN
     MAIN -. "DropMsg · kit: resize, anti-alias, taa-scale, graphics, measure, stats-view, stats-page (1/s)" .-> RENDER
     PHYS -. "SpawnTaskWorkers, AudioMsg cues" .-> MAIN
     MAIN -- "voices + live AudioParams" --> AUDIO

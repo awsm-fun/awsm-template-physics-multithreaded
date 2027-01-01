@@ -554,6 +554,14 @@ fn setup(
                     // No AA reconcile here: the render worker BUILT at the
                     // desired mode (it rode the spawn payload).
                 }
+                // Every later frame would be silently blank. Say so on the page.
+                Ok(RenderMsg::GpuLost { reason }) => {
+                    graphics.lost(); // what was switched there may be why
+                    let message =
+                        format!("the GPU was lost ({reason}): reload the page to start again");
+                    loading_log(&format!("ERROR: {message}"));
+                    status.set(format!("render error: {message}"));
+                }
                 Ok(RenderMsg::Error { message }) => {
                     loading_log(&format!("ERROR: {message}"));
                     status.set(format!("render error: {message}"));

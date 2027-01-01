@@ -69,8 +69,8 @@ flowchart TB
     MAIN -- "1 · spawns, transfers the OffscreenCanvas" --> RENDER
     MAIN -- "2 · spawns with PhysicsInit" --> PHYS
     MAIN -- "3 · spawns with the TaskPool address" --> POOL
-    RENDER -. "RenderMsg: Progress, PhysicsInit, Ready, Error · kit: aa-compile-*, stats (~1/s)" .-> MAIN
-    MAIN -. "DropMsg · kit: resize, anti-alias, taa-scale, stats-view, stats-page (1/s)" .-> RENDER
+    RENDER -. "RenderMsg: Progress, PhysicsInit, Ready, Error · kit: aa-compile-*, graphics-options, graphics-done, measured, stats (~1/s)" .-> MAIN
+    MAIN -. "DropMsg · kit: resize, anti-alias, taa-scale, graphics, measure, stats-view, stats-page (1/s)" .-> RENDER
     PHYS -. "SpawnTaskWorkers, AudioMsg cues" .-> MAIN
     MAIN -- "voices + live AudioParams" --> AUDIO
     RENDER -. "spawned on demand, buffers transferred" .-> BASIS
@@ -382,18 +382,19 @@ applied live and remembered (`localStorage`, prefix `awsm_box3d_mt_`):
   runs out of levers, or frames are missed at a scale you chose, a small
   banner (the kit's, styled in `index.html`) says so after a few seconds
   without input.
-- **Anti-aliasing**: Off, SMAA, MSAA 4×, TAA, and TAA's upscaling presets
-  Quality (67%), Balanced (58%) and Performance (50%), which shade fewer
-  pixels and rebuild the output at the resolution above. TAA is the
-  default on a desktop; a touch device and a software GPU start with Off,
-  and a touch device says so once with a notice. A change recompiles the
+- **Anti-aliasing**: Off, SMAA and MSAA 4×. By the visibility buffer (see
+  below) also TAA and its upscaling presets Quality (67%), Balanced (58%) and
+  Performance (50%), which shade fewer pixels and rebuild the output at the
+  resolution above. On a desktop the default is MSAA 4×, or TAA by the
+  visibility buffer; a touch device and a software GPU start with Off, and a
+  touch device says so once with a notice. A change recompiles the
   renderer's pipelines behind a "Compiling Pipelines" overlay the first time
   (switching between TAA presets compiles nothing).
 
 URL flags: `?reset` forgets the stored settings (and the Stats panel's
-state), `?aa=<id>` (`off`, `smaa`, `msaa`, `taa`, `taa-quality`,
-`taa-balanced`, `taa-performance`) picks a mode for one session without
-storing it. Choices from before TAA (including the pre-0.42
+state), `?aa=<id>` (`off`, `smaa`, `msaa`, and with `?visibility` also
+`taa`, `taa-quality`, `taa-balanced`, `taa-performance`) picks a mode for one
+session without storing it. Choices from before TAA (including the pre-0.42
 `awsm_msaa` / `awsm_smaa` keys) carry over.
 
 The Settings and the Stats panel are
@@ -404,6 +405,30 @@ templates: main shows them, the render worker applies the settings
 measures the stats. Under TAA, the render thread resets a ball's motion
 history when it teleports (the fall-through respawn), so the respawned ball
 does not reproject the history of where it fell from.
+
+### Advanced graphics
+
+A button in the Settings opens it. It stands on the left, across from the
+Stats, so that you see what a switch does.
+
+- **Forward rendering.** The renderer can draw in two ways: forward (the
+  default here) or by a visibility buffer. It can't change that while it runs,
+  so the switch loads the page again. Forward is good at few lights and little
+  that covers each other. It has no TAA (MSAA is the default there), no
+  reflections of the scene and no contact shadows. *Depth first* is for forward
+  only. `?forward`, `?visibility` and `?prepass` try one for a single visit,
+  and `DRAW_FORWARD` in `main_thread.rs` is what everybody starts with.
+- **A switch per effect.** The scene says what is on. Only what somebody
+  changed is stored, so a new scene brings its own picture along. A switch the
+  scene has no use for, or that the forward path can't do, isn't shown.
+- **Measure what each costs.** Flips every switch three times and times the
+  GPU before and after, in up to a minute. The report can be copied. Costs
+  differ a lot between computers, so measure on a slow one too, in a release
+  build (`task serve`).
+
+On an Apple computer, this table takes 1.9 ms of GPU time forward with MSAA 4×
+at 1600 × 900, of which its shadows are 0.9 ms. That is next to nothing to
+draw: measure again once there is a game.
 
 ### Stats
 
@@ -630,7 +655,7 @@ git submodule at `vendor/box3d` and built by the local `packages/box3d-sys` crat
 [Box3D — C physics inside the same wasm module](#box3d--c-physics-inside-the-same-wasm-module)
 and `BOX3D.md` for the integration reference.
 
-All Rust crates are from **crates.io** — `awsm-renderer` family `0.50`,
+All Rust crates are from **crates.io** — `awsm-renderer` family `0.56`,
 `awsm-audio` family `2.7`, `dominator` / `futures-signals`, `glam` `0.32`,
 `libm` (the wasm libc shim's transcendentals) — with **two** exceptions.
 `awsm-renderer-settings` and `awsm-renderer-stats` (the Settings and Stats

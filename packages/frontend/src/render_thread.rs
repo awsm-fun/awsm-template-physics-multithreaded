@@ -25,8 +25,9 @@ use awsm_renderer::buffer::shared_arena::foreign_write;
 use awsm_renderer::preallocation::Preallocation;
 use awsm_renderer::transforms::TransformKey;
 use awsm_renderer_settings::{
-    apply_anti_aliasing, apply_taa_scale, post_to_page, scene_anti_aliasing, AaMode,
-    SettingsToPage, SettingsToWorker,
+    apply_anti_aliasing, apply_taa_scale, post_to_page, scene_anti_aliasing, AaMode, Drawing,
+    GraphicsToPage, GraphicsToWorker, Measuring, SceneGraphics, SettingsToPage, SettingsToWorker,
+    Switches,
 };
 use awsm_renderer_stats::{
     post_report, stats_logging, FrameInput, RendererTimings, StatsCollector, StatsToWorker,
@@ -166,6 +167,12 @@ pub fn start(payload: JsValue) -> Result<(), JsValue> {
         .unwrap_or_default();
     let desired_aa = AaMode::from_id(&aa_id)
         .ok_or_else(|| JsValue::from_str(&format!("render worker: unknown aa mode {aa_id:?}")))?;
+    // How main wants it drawn: forward or not (Advanced graphics).
+    let drawing = js_sys::Reflect::get(&payload, &JsValue::from_str("drawing"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .map(|query| Drawing::from_query(&query))
+        .unwrap_or_default();
     // The camera ring main writes (see `CameraRing`): leaked by main in the
     // same `WebAssembly.Memory`, so its address is valid here.
     let camera_ptr = js_sys::Reflect::get(&payload, &JsValue::from_str("camera_ptr"))
@@ -184,6 +191,7 @@ pub fn start(payload: JsValue) -> Result<(), JsValue> {
     let camera = Rc::new(RefCell::new(OrbitCamera::start()));
     let pending_aa: Rc<Cell<Option<AaMode>>> = Rc::new(Cell::new(None));
     let pending_taa_scale: Rc<Cell<Option<f32>>> = Rc::new(Cell::new(None));
+    let advanced = Advanced::default();
     let drop_target: Rc<RefCell<Option<DropTarget>>> = Rc::new(RefCell::new(None));
     install_render_input(
         camera.clone(),
@@ -191,6 +199,7 @@ pub fn start(payload: JsValue) -> Result<(), JsValue> {
         drop_target.clone(),
         pending_aa.clone(),
         pending_taa_scale.clone(),
+        advanced.clone(),
     )?;
     // The panel's "starting…" until the scene is on screen.
     post_report(STATS.with_borrow(StatsCollector::placeholder));
@@ -206,10 +215,12 @@ pub fn start(payload: JsValue) -> Result<(), JsValue> {
             gpu_builder,
             origin,
             desired_aa,
+            drawing,
             camera_ring,
             camera,
             pending_aa,
             pending_taa_scale,
+            advanced,
             drop_target,
         )
         .await;
@@ -230,7 +241,11 @@ pub fn start(payload: JsValue) -> Result<(), JsValue> {
 ///
 /// Measure again when the scene changes: `renderer.meshes.geometry_pool_used_bytes()`
 /// is the first number, and the second is about a fifteenth of it.
-fn scene_geometry() -> Preallocation {
+fn scene_geometry(drawing: Drawing) -> Preallocation {
+    if drawing.forward {
+        // That path keeps the geometry in another way, and grows into it.
+        return Preallocation::default();
+    }
     Preallocation {
         mesh_geometry_bytes: 202_000,
         mesh_index_bytes: 14_000,
@@ -245,10 +260,12 @@ async fn run(
     gpu_builder: awsm_renderer::core::renderer::AwsmRendererWebGpuBuilder,
     origin: String,
     desired_aa: AaMode,
+    drawing: Drawing,
     camera_ring: &'static CameraRing,
     camera: Rc<RefCell<OrbitCamera>>,
     pending_aa: Rc<Cell<Option<AaMode>>>,
     pending_taa_scale: Rc<Cell<Option<f32>>>,
+    advanced: Advanced,
     drop_target: Rc<RefCell<Option<DropTarget>>>,
 ) -> Result<(), JsValue> {
     use awsm_renderer::camera::CameraParams;
@@ -261,7 +278,9 @@ async fn run(
     // core GPU resources — takes visible time here.
     let mut renderer = AwsmRendererBuilder::new(gpu_builder)
         .with_anti_aliasing(desired_aa.to_anti_aliasing())
-        .with_preallocation(scene_geometry())
+        // Forward, or by a visibility buffer: main decides (`DRAW_FORWARD`).
+        .with_features(drawing.features(Default::default()))
+        .with_preallocation(scene_geometry(drawing))
         // GPU timing for the Stats panel's GPU group: `Frame` tier =
         // timestamp queries on every pass, folded into one whole-frame span
         // (cheap; silently off without `timestamp-query`). The CPU tier is
@@ -377,6 +396,13 @@ async fn run(
     )
     .await
     .map_err(|e| JsValue::from_str(&format!("load_scene_for_player: {e}")))?;
+    // Advanced graphics: main hears which switches there are, as the scene has
+    // them, before anything is changed.
+    let graphics = SceneGraphics::new(&renderer, &loaded.lights);
+    post_to_page(&GraphicsToPage::GraphicsOptions {
+        values: graphics.options(),
+    });
+    *advanced.scene.borrow_mut() = Some(graphics);
     // The loader builds the scene's particle emitters; the host ticks them
     // each frame (as it advances the clips), in the render loop below.
     let mut particles = awsm_renderer_scene_loader::ParticleDriver::new(&loaded);
@@ -626,6 +652,28 @@ async fn run(
             }
             return;
         }
+        // A switch of Advanced graphics: the same way, as it can compile, too.
+        if let Some((id, values)) = advanced.pending.take() {
+            reconfiguring.set(true);
+            let cell = cell_loop.clone();
+            let done = reconfiguring.clone();
+            let advanced = advanced.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let (renderer, scene) = (cell.borrow_mut().take(), advanced.scene.take());
+                if let (Some(mut renderer), Some(mut scene)) = (renderer, scene) {
+                    let error = scene.apply(&mut renderer, &values).await.err();
+                    *cell.borrow_mut() = Some(renderer);
+                    advanced.scene.replace(Some(scene));
+                    post_to_page(&GraphicsToPage::GraphicsDone { id, error });
+                }
+                done.set(false);
+            });
+            if let Some(cb) = raf_run.borrow().as_ref() {
+                let _ =
+                    awsm_renderer::web_global::request_animation_frame(cb.as_ref().unchecked_ref());
+            }
+            return;
+        }
         // Frame-work clock starts here — everything above is early-out paths.
         let work_t0 = perf.now();
         let mut cell_ref = cell_loop.borrow_mut();
@@ -808,6 +856,17 @@ async fn run(
                 tracing::warn!("render thread: render error: {err}");
             }
             lap(stats, Phase::Render);
+
+            // Advanced graphics times the picture as it is now.
+            let mut measuring = advanced.measuring.borrow_mut();
+            let measured = measuring
+                .as_mut()
+                .and_then(|timer| timer.frame(vsync_ms, perf.now() - work_t0));
+            if let Some(measured) = measured {
+                *measuring = None;
+                post_to_page(&GraphicsToPage::Measured(measured));
+            }
+            drop(measuring);
 
             // The frame's stats: about once a second the collector closes a
             // window, the physics group is built from the shared counters, and
@@ -1042,10 +1101,40 @@ fn aspect(canvas: &web_sys::OffscreenCanvas) -> f32 {
     (canvas.width().max(1) as f32) / (canvas.height().max(1) as f32)
 }
 
+/// Advanced graphics, between the messages and the render loop: what main asked
+/// for and the loop has not done yet.
+#[derive(Clone, Default)]
+struct Advanced {
+    /// The loaded scene's switches.
+    scene: Rc<RefCell<Option<SceneGraphics>>>,
+    /// The latest switches, with the message's id. A newer one replaces one not
+    /// applied yet.
+    pending: Rc<Cell<Option<(u32, Switches)>>>,
+    /// Times the picture as it is, over some frames.
+    measuring: Rc<RefCell<Option<Measuring>>>,
+}
+
+impl Advanced {
+    fn handle(&self, message: GraphicsToWorker) {
+        match message {
+            GraphicsToWorker::Graphics { id, values } => self.pending.set(Some((id, values))),
+            GraphicsToWorker::Measure {
+                id,
+                settle,
+                samples,
+            } => {
+                self.measuring
+                    .replace(Some(Measuring::new(id, settle, samples)));
+            }
+        }
+    }
+}
+
 /// Install this worker's `onmessage`, for the rest of its life (it replaces
 /// the bootstrap's init handler, which has done its job): the kit's messages
-/// — Settings' `anti-alias`, `resize` and `taa-scale`, the stats panel's
-/// `stats-view` and `stats-page` — and [`DropMsg`] clicks. (The camera does
+/// — Settings' `anti-alias`, `resize` and `taa-scale`, `graphics` and
+/// `measure` of Advanced graphics, the stats panel's `stats-view` and
+/// `stats-page` — and [`DropMsg`] clicks. (The camera does
 /// not come through here: see [`CameraRing`].)
 ///
 /// A click becomes a ball once the scene is loaded (`drop_target`): unproject
@@ -1058,6 +1147,7 @@ fn install_render_input(
     drop_target: Rc<RefCell<Option<DropTarget>>>,
     pending_aa: Rc<Cell<Option<AaMode>>>,
     pending_taa_scale: Rc<Cell<Option<f32>>>,
+    advanced: Advanced,
 ) -> Result<(), JsValue> {
     let scope = js_sys::global().unchecked_into::<web_sys::DedicatedWorkerGlobalScope>();
     let cb = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
@@ -1094,6 +1184,16 @@ fn install_render_input(
             Some(Err(err)) => {
                 post_to_main(&RenderMsg::Error {
                     message: format!("a settings message did not parse: {err}"),
+                });
+                return;
+            }
+            None => {}
+        }
+        match GraphicsToWorker::from_js(&data) {
+            Some(Ok(message)) => return advanced.handle(message),
+            Some(Err(err)) => {
+                post_to_main(&RenderMsg::Error {
+                    message: format!("an Advanced graphics message did not parse: {err}"),
                 });
                 return;
             }

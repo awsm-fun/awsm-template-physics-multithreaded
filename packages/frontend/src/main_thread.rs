@@ -29,10 +29,11 @@ use std::rc::Rc;
 
 use awsm_renderer_settings::fullscreen::{self, FullscreenHooks};
 use awsm_renderer_settings::{
-    probe_gpu, AutoTuneHooks, GpuInfo, SettingsConfig, SettingsHooks, SettingsOptions,
-    SettingsPanel, SettingsStore, SettingsToWorker, SettingsUi, TuneSummary,
+    probe_gpu, AutoTuneHooks, Drawing, GpuInfo, GraphicsHooks, GraphicsPanel, SettingsConfig,
+    SettingsHooks, SettingsOptions, SettingsPanel, SettingsStore, SettingsToWorker, SettingsUi,
+    TuneSummary,
 };
-use awsm_renderer_stats::{StatsHooks, StatsPanel, StatsToWorker};
+use awsm_renderer_stats::{StatRow, StatsHooks, StatsPanel, StatsToWorker, GPU};
 use dominator::{clone, html};
 use futures_signals::signal::Mutable;
 use wasm_bindgen::prelude::*;
@@ -59,8 +60,9 @@ type Audio = Rc<RefCell<Option<AudioController>>>;
 type RenderRef = Rc<RefCell<Option<Worker>>>;
 
 /// The prefix of every `localStorage` key this app writes: the resolution
-/// (`res_scale`), the anti-aliasing mode (`aa`), the Stats panel (`stats`)
-/// and its groups (`stats_open_<id>`). Every experiment is served from the
+/// (`res_scale`), the anti-aliasing mode (`aa`), Advanced graphics
+/// (`graphics`, `forward`, `prepass`), the Stats panel (`stats`) and its
+/// groups (`stats_open_<id>`). Every experiment is served from the
 /// same origin (awsm.fun), so each app's keys carry its own prefix; change it
 /// when starting a new project from this template.
 const STORAGE_PREFIX: &str = "awsm_box3d_mt_";
@@ -71,12 +73,13 @@ pub(crate) const QUALITY_NOTICE_ID: &str = "quality-notice";
 
 /// The graphics Settings this app offers (awsm-renderer-settings' defaults):
 ///
-/// - **Anti-aliasing**: Off, SMAA, MSAA 4×, TAA, and the TAA upscaling
-///   presets Quality (67%), Balanced (58%) and Performance (50%). TAA is the
-///   default on a desktop; a touch device and a software GPU start with Off
-///   (they optimize for frame rate, and a one-time notice on a touch device
-///   points at Settings). A stored choice always wins, and `?aa=<id>`
-///   overrides it for one session.
+/// - **Anti-aliasing**: Off, SMAA and MSAA 4×, the default on a desktop. By the
+///   visibility buffer also TAA, the default there, and its upscaling presets
+///   Quality (67%), Balanced (58%) and Performance (50%). A touch device and a
+///   software GPU start with Off (they optimize for frame rate, and a one-time
+///   notice on a touch device points at Settings). A stored choice wins over
+///   the default, and `?aa=<id>` over both for one session, as long as the way
+///   of drawing has that mode.
 /// - **Resolution** (the fill-rate lever): the canvas renders at
 ///   `devicePixelRatio × scale` device pixels, from 50% in 5% steps (up to
 ///   200% on a ~1x desktop display, 100% on a dense one). Fill
@@ -90,9 +93,18 @@ pub(crate) const QUALITY_NOTICE_ID: &str = "quality-notice";
 ///   upscaling presets scale the renderer's internal size on top of it.
 ///   The kit's auto-tuner moves the default from there (see `feed_tuner`);
 ///   a slider drag makes the scale the user's, which it never moves.
-fn settings_config() -> SettingsConfig {
-    SettingsConfig::default()
+fn settings_config(drawing: Drawing) -> SettingsConfig {
+    drawing.settings(SettingsConfig::default())
 }
+
+/// Whether the renderer draws forward, until somebody says otherwise in
+/// Advanced graphics (in the Settings). Forward is good at few lights and
+/// little that covers each other, but has no temporal anti-aliasing and no
+/// reflections of the scene. Measure both there when your scene has grown.
+const DRAW_FORWARD: bool = true;
+
+/// The game's name, for the report of Advanced graphics.
+const TITLE: &str = "Box3D multithreaded";
 
 /// The pre-0.42 per-toggle anti-aliasing keys (no app prefix), migrated to
 /// `<prefix>aa` once and then removed.
@@ -116,6 +128,25 @@ pub fn start() -> Result<(), JsValue> {
     let about = About::default();
     let render_ref: RenderRef = Rc::new(RefCell::new(None));
 
+    // Advanced graphics (awsm-renderer-settings), opened from the Settings: how
+    // the renderer draws, a switch per effect, and what each costs. What the
+    // Settings, the auto-tuner and the Stats panel send to the render worker
+    // goes through it, so that it can keep them quiet while it measures.
+    let graphics = GraphicsPanel::new(
+        &dominator::body(),
+        store.clone(),
+        TITLE,
+        Drawing::of_page(&store, DRAW_FORWARD),
+        GraphicsHooks {
+            post: Box::new(clone!(render_ref => move |message| {
+                if let Some(render) = render_ref.borrow().as_ref() {
+                    let _ = render.post_message(message);
+                }
+            })),
+            freeze: None,
+        },
+    );
+
     // The Stats panel (top right, hidden by default) and the bottom-left
     // Stats button. awsm-renderer-stats fills the panel from the render
     // worker's reports; it sends the worker which groups are open (only those
@@ -130,15 +161,17 @@ pub fn start() -> Result<(), JsValue> {
         &stats_el,
         Some(&stats_button),
         StatsHooks {
-            post: Box::new(clone!(render_ref => move |message: &StatsToWorker| {
-                if let Some(render) = render_ref.borrow().as_ref() {
-                    post_kit(render, message.to_js());
-                }
-            })),
+            post: Box::new(
+                clone!(graphics => move |message: &StatsToWorker| graphics.post(message)),
+            ),
             on_help: Some(Box::new(clone!(about => move || about.show(Tab::Stats)))),
             page_part: PAGE_FRAME_PART.to_string(),
             app_sections: None,
-            section_rows: None,
+            // What is being drawn, under the GPU's passes.
+            section_rows: Some(Box::new(clone!(graphics => move |id, _| {
+                let rows = if id == GPU { graphics.rows() } else { Vec::new() };
+                rows.into_iter().map(|(label, value)| StatRow::new(label, value)).collect()
+            }))),
             shown: None,
         },
     );
@@ -147,7 +180,7 @@ pub fn start() -> Result<(), JsValue> {
     let app = html!("div", {
         .child(html!("canvas" => HtmlCanvasElement, {
             .class("canvas")
-            .after_inserted(clone!(status, stats, render_ref => move |canvas| {
+            .after_inserted(clone!(status, stats, graphics, render_ref => move |canvas| {
                 // The GPU probe first: the Settings' defaults depend on it (a
                 // software adapter starts lower), and the canvas is sized
                 // from them before it goes to the render worker.
@@ -158,7 +191,7 @@ pub fn start() -> Result<(), JsValue> {
                         gpu.is_fallback,
                         gpu.max_texture_dim
                     );
-                    if let Err(e) = setup(canvas, status.clone(), stats, store, gpu, render_ref) {
+                    if let Err(e) = setup(canvas, status.clone(), stats, graphics, store, gpu, render_ref) {
                         status.set(format!("setup error: {e:?}"));
                         tracing::error!("main thread setup: {e:?}");
                     }
@@ -202,8 +235,13 @@ fn element(tag: &str, class: &str) -> HtmlElement {
 /// (reports still showing a `status` have no figures yet). `may_raise` is
 /// always true: this page has no rounds or menus to wait for (0.1.8's
 /// behaviour; `tune_in(summary, None, None)` would wait for 3 s without input).
-fn feed_tuner(settings: &SettingsPanel, stats: &StatsPanel) {
+fn feed_tuner(settings: &SettingsPanel, stats: &StatsPanel, graphics: &GraphicsPanel) {
     if let Some(report) = stats.last_report().filter(|r| r.status.is_none()) {
+        let gpu = Some(report.gpu.headline.as_str());
+        graphics.stats(gpu, report.summary.fps);
+        if graphics.is_measuring() {
+            return; // another picture than the one to tune
+        }
         let s = report.summary;
         settings.tune(
             TuneSummary {
@@ -213,16 +251,6 @@ fn feed_tuner(settings: &SettingsPanel, stats: &StatsPanel) {
             },
             true,
         );
-    }
-}
-
-/// Posts one of the kit's messages (already a JS value) to the render worker.
-fn post_kit(render: &Worker, message: Result<JsValue, String>) {
-    match message {
-        Ok(value) => {
-            let _ = render.post_message(&value);
-        }
-        Err(err) => tracing::error!("main thread: kit message: {err}"),
     }
 }
 
@@ -300,6 +328,7 @@ fn setup(
     canvas: HtmlCanvasElement,
     status: Mutable<String>,
     stats: StatsPanel,
+    graphics: GraphicsPanel,
     store: SettingsStore,
     gpu: GpuInfo,
     render_ref: RenderRef,
@@ -325,7 +354,7 @@ fn setup(
         &body,
         &canvas,
         store,
-        &SettingsOptions::new(&settings_config(), Some(gpu)),
+        &SettingsOptions::new(&settings_config(graphics.drawing()), Some(gpu)),
         SettingsUi::default(),
         loading_log,
     );
@@ -402,6 +431,12 @@ fn setup(
     // The startup anti-aliasing mode (its id) rides the spawn payload so the
     // render worker BUILDS at it (no post-`Ready` reconcile recompile).
     set(&payload, "aa", &JsValue::from_str(settings.aa().id()));
+    // How it draws can't be changed once it runs, so that is in there, too.
+    set(
+        &payload,
+        "drawing",
+        &JsValue::from_str(graphics.drawing().query()),
+    );
     set(
         &payload,
         "camera_ptr",
@@ -439,13 +474,13 @@ fn setup(
     // Handle messages coming back from the render worker: the kit's (the
     // "compiling pipelines" overlay, the stats reports) first, then ours.
     let on_render_msg = Closure::<dyn FnMut(MessageEvent)>::new(
-        clone!(physics, status, audio, settings, stats, cues_ms, perf => move |e: MessageEvent| {
+        clone!(physics, status, audio, settings, graphics, stats, cues_ms, perf => move |e: MessageEvent| {
             let data = e.data();
-            if settings.handle_js(&data) {
+            if settings.handle_js(&data) || graphics.handle_js(&data) {
                 return;
             }
             if stats.handle_js(&data) {
-                feed_tuner(&settings, &stats);
+                feed_tuner(&settings, &stats, &graphics);
                 return;
             }
             match serde_wasm_bindgen::from_value::<RenderMsg>(data) {
@@ -514,6 +549,7 @@ fn setup(
                     // auto-tuner's warm-up starts here too.
                     settings.ready();
                     settings.tune_ready();
+                    graphics.ready();
                     status.set("playing — roll · Space jump · click drops a ball · right-drag orbit".into());
                     // No AA reconcile here: the render worker BUILT at the
                     // desired mode (it rode the spawn payload).
@@ -535,8 +571,9 @@ fn setup(
         on_render_msg.as_ref().unchecked_ref(),
     )?;
     on_render_msg.forget();
-    // Publish the handle for the Settings and Stats panels' messages.
+    // Publish the handle for the panels' messages.
     *render_ref.borrow_mut() = Some(render.clone());
+    graphics.started(&settings);
 
     // The Settings start following the canvas's layout size (the backing
     // store is CSS size × dpr × the resolution scale; without this it keeps
@@ -547,14 +584,14 @@ fn setup(
     settings.start(
         &canvas,
         SettingsHooks {
-            on_resize: Box::new(clone!(render => move |width, height| {
-                post_kit(&render, SettingsToWorker::Resize { width, height }.to_js());
+            on_resize: Box::new(clone!(graphics => move |width, height| {
+                graphics.post(&SettingsToWorker::Resize { width, height });
             })),
-            on_anti_alias: Box::new(clone!(render => move |mode| {
-                post_kit(&render, SettingsToWorker::AntiAlias { mode }.to_js());
+            on_anti_alias: Box::new(clone!(graphics => move |mode| {
+                graphics.post(&SettingsToWorker::AntiAlias { mode });
             })),
             open_button: Some(settings_button.into()),
-            extra_rows: Vec::new(),
+            extra_rows: vec![graphics.settings_row()],
         },
     );
     // The kit's resolution auto-tuner: from the stats reports (`feed_tuner`)
@@ -566,9 +603,9 @@ fn setup(
     // frames are missed at a resolution the user chose;
     // `settings.set_tune_banner(None)` after this call silences it.
     settings.auto_tune(AutoTuneHooks {
-        post_taa_scale: Box::new(clone!(render => move |scale| {
-            post_kit(&render, SettingsToWorker::TaaScale { scale }.to_js());
-        })),
+        post_taa_scale: Box::new(move |scale| {
+            graphics.post(&SettingsToWorker::TaaScale { scale });
+        }),
         log: Some(Box::new(|line: &str| tracing::info!("[tune] {line}"))),
         on_advice: None,
         on_struggling: None,
